@@ -1,0 +1,9 @@
+# Local development secrets (copy to .dev.vars and fill in real values).
+# Never commit .dev.vars — it is git-ignored.
+
+BETTER_AUTH_SECRET=replace-with-a-random-32-byte-base64-secret
+BETTER_AUTH_URL=https://learn-mcp-step-06.shakirhussain.workers.dev
+# Owner URL used ONLY by db:migrate and db:seed scripts
+NEON_OWNER_URL=postgresql://OWNER:PASSWORD@HOST/DATABASE?sslmode=verify-full
+# Least-privilege connector role URL (app_connector, NOBYPASSRLS) used by the Worker
+NEON_URL=postgresql://app_connector:PASSWORD@HOST/DATABASE?sslmode=verify-full
