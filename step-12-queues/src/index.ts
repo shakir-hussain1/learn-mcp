@@ -1,0 +1,1249 @@
+import { env } from "cloudflare:workers";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { renderConsentPage, renderLoginPage } from "./auth-pages.ts";
+import { createAuth, ensurePersonalOrganization } from "./auth.ts";
+import { forTenant } from "./db.ts";
+import {
+  DEFAULT_SIMILARITY_THRESHOLD,
+  EMBED_DIMENSIONS,
+  embedTexts,
+  formatPgVector,
+  splitIntoPassages,
+} from "./embed.ts";
+import { BUSINESS_QUERY_MAP } from "./queries.ts";
+import {
+  chunkRows,
+  IMPORT_BATCH_SIZE,
+  IMPORT_DLQ_NAME,
+  IMPORT_QUEUE_NAME,
+  parseOrderCsv,
+  processDlqMessage,
+  processImportMessage,
+  type ImportQueueMessage,
+} from "./imports.ts";
+import {
+  addPolicyDocumentInputSchema,
+  addPolicyDocumentOutputSchema,
+  addToDraftInputSchema,
+  bulkImportOrdersInputSchema,
+  bulkImportOrdersOutputSchema,
+  clearDraftInputSchema,
+  clearDraftOutputSchema,
+  createOrderInputSchema,
+  createOrderOutputSchema,
+  draftOutputSchema,
+  findProductsInputSchema,
+  findProductsOutputSchema,
+  getImportStatusInputSchema,
+  getImportStatusOutputSchema,
+  getSalesSummaryInputSchema,
+  getSalesSummaryOutputSchema,
+  listMyCompaniesInputSchema,
+  listMyCompaniesOutputSchema,
+  listOrdersInputSchema,
+  listOrdersOutputSchema,
+  openOrderFormInputSchema,
+  openOrderFormOutputSchema,
+  searchSalesPolicyInputSchema,
+  searchSalesPolicyOutputSchema,
+  submitDraftInputSchema,
+  updateCompanyPlaybookInputSchema,
+  updateCompanyPlaybookOutputSchema,
+  viewDraftInputSchema,
+} from "./schemas.ts";
+import { createSkillsExtension } from "./skills-catalog.ts";
+import { getTenant, resolveTenantContext, runWithTenant, type TenantContext } from "./tenant.ts";
+import {
+  enforceWriteRateLimit,
+  getUserStateStub,
+  UserState,
+  type DraftItem,
+} from "./user-state.ts";
+export { UserState };
+import ordersTableHtml from "./widgets/dist/orders-table.html?raw";
+import salesChartHtml from "./widgets/dist/sales-chart.html?raw";
+import orderFormHtml from "./widgets/dist/order-form.html?raw";
+
+const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+const ORDERS_TABLE_URI = "ui://stockroom/orders-table.html";
+const SALES_CHART_URI = "ui://stockroom/sales-chart.html";
+const ORDER_FORM_URI = "ui://stockroom/order-form.html";
+
+// Create the stateless handler once at module scope.
+const skillsExtension = createSkillsExtension(env);
+const mcpHandler = createMcpHandler(createServer);
+
+function isAdmin(role: string): boolean {
+  return role === "admin" || role === "owner";
+}
+
+function getEmbedOptions() {
+  const mode = (env as { EMBED_MODE?: string }).EMBED_MODE;
+  return {
+    ai: env.AI,
+    embedMode: mode,
+  };
+}
+
+// Fresh McpServer per authenticated request.
+function createServer(): McpServer {
+  const server = new McpServer(
+    {
+      name: "learn-mcp-step-12",
+      version: "1.0.0",
+    },
+    {
+      extensions: [skillsExtension],
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // MCP Apps UI resources (ui:// self-contained React single-file bundles)
+  // ---------------------------------------------------------------------------
+
+  const uiResources: Array<{ name: string; uri: string; description: string; html: string }> = [
+    {
+      name: "Orders Table",
+      uri: ORDERS_TABLE_URI,
+      description: "Interactive searchable and paginated table of company orders.",
+      html: ordersTableHtml,
+    },
+    {
+      name: "Sales Chart",
+      uri: SALES_CHART_URI,
+      description: "Interactive sales summary bar chart grouped by month, product, or customer.",
+      html: salesChartHtml,
+    },
+    {
+      name: "New Sales Order Form",
+      uri: ORDER_FORM_URI,
+      description: "Interactive order-entry form that submits create_order through the host.",
+      html: orderFormHtml,
+    },
+  ];
+
+  for (const res of uiResources) {
+    server.registerResource(
+      res.name,
+      res.uri,
+      {
+        description: res.description,
+        mimeType: MCP_APP_MIME_TYPE,
+      },
+      async () => ({
+        contents: [
+          {
+            uri: res.uri,
+            mimeType: MCP_APP_MIME_TYPE,
+            text: res.html,
+          },
+        ],
+      }),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Semantic search tools (pgvector + Workers AI bge-m3 under FORCE RLS)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "search_sales_policy",
+    {
+      title: "Search sales policy",
+      description:
+        "Search your active company's sales policies (discounts, returns, credit terms) by meaning using pgvector. Always cite the returned document and line number. If abstained is true, tell the user plainly that the policies do not cover this question.",
+      inputSchema: searchSalesPolicyInputSchema,
+      outputSchema: searchSalesPolicyOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ question }) => {
+      const ctx = getTenant();
+      const [queryVec] = await embedTexts([question], getEmbedOptions());
+      const vecLiteral = formatPgVector(queryVec);
+      const threshold = DEFAULT_SIMILARITY_THRESHOLD;
+
+      const rows = await forTenant(env, ctx, async (client) => {
+        const res = await client.query<{
+          document_id: string;
+          title: string;
+          line: number;
+          content: string;
+          similarity: number;
+        }>(
+          `SELECT
+             p.document_id,
+             d.title,
+             p.line,
+             p.content,
+             (1 - (p.embedding <=> $2::vector))::float8 AS similarity
+           FROM policy_passages p
+           JOIN policy_documents d
+             ON d.org_id = p.org_id AND d.document_id = p.document_id
+           WHERE p.org_id = $1
+           ORDER BY p.embedding <=> $2::vector ASC
+           LIMIT 3`,
+          [ctx.orgId, vecLiteral],
+        );
+        return res.rows;
+      });
+
+      const matching = rows.filter((r) => r.similarity >= threshold);
+      if (matching.length === 0) {
+        const msg =
+          "The company's sales policies do not cover this question. Tell the user plainly that it is not covered and to check with their manager.";
+        return {
+          content: [{ type: "text", text: `Abstained (threshold ${threshold}). ${msg}` }],
+          structuredContent: {
+            question,
+            abstained: true,
+            threshold,
+            message: msg,
+            passages: [],
+          },
+        };
+      }
+
+      const passages = matching.map((r) => ({
+        document: r.document_id,
+        title: r.title,
+        line: r.line,
+        content: r.content,
+        similarity: Number(r.similarity.toFixed(4)),
+      }));
+
+      const text = [
+        `Found ${passages.length} matching policy passage(s) for "${ctx.orgName}". Cite document and line in your answer:`,
+        ...passages.map(
+          (p) =>
+            `- [${p.document}:${p.line}] (similarity ${p.similarity}): ${p.content}`,
+        ),
+      ].join("\n");
+
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: {
+          question,
+          abstained: false,
+          threshold,
+          message: "Answer using only the cited passages below.",
+          passages,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    "find_products",
+    {
+      title: "Find products by meaning",
+      description:
+        "Find products in your active company's catalog by natural-language description (for example 'something for commercial kitchens' or 'loose tea for offices') using pgvector cosine similarity.",
+      inputSchema: findProductsInputSchema,
+      outputSchema: findProductsOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ query, limit }) => {
+      const ctx = getTenant();
+      const [queryVec] = await embedTexts([query], getEmbedOptions());
+      const vecLiteral = formatPgVector(queryVec);
+      const maxRows = limit ?? 5;
+
+      const rows = await forTenant(env, ctx, async (client) => {
+        const res = await client.query<{
+          product_id: string;
+          name: string;
+          category: string;
+          catalog_price: string;
+          description: string;
+          similarity: number;
+        }>(
+          `SELECT
+             p.product_id,
+             p.name,
+             c.name AS category,
+             p.catalog_price::text AS catalog_price,
+             COALESCE(p.description, p.name) AS description,
+             (1 - (p.description_embedding <=> $2::vector))::float8 AS similarity
+           FROM products p
+           JOIN categories c
+             ON c.org_id = p.org_id AND c.category_id = p.category_id
+           WHERE p.org_id = $1
+             AND p.description_embedding IS NOT NULL
+           ORDER BY p.description_embedding <=> $2::vector ASC
+           LIMIT $3`,
+          [ctx.orgId, vecLiteral, maxRows],
+        );
+        return res.rows;
+      });
+
+      const products = rows.map((r) => ({
+        productId: r.product_id,
+        name: r.name,
+        category: r.category,
+        catalogPrice: r.catalog_price,
+        description: r.description,
+        similarity: Number(r.similarity.toFixed(4)),
+      }));
+
+      const text =
+        products.length === 0
+          ? "No embedded products found for your company yet."
+          : [
+              `Top ${products.length} matching product(s):`,
+              ...products.map(
+                (p) =>
+                  `- ${p.productId}: ${p.name} (${p.category}, ${p.catalogPrice}, sim ${p.similarity}) — ${p.description}`,
+              ),
+            ].join("\n");
+
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: { query, products },
+      };
+    },
+  );
+
+  server.registerTool(
+    "add_policy_document",
+    {
+      title: "Add or replace policy document (admin only)",
+      description:
+        "Split a policy document into one passage per line, embed every passage with @cf/baai/bge-m3 via Workers AI, and replace any previous version of that document for your company in one transaction. Admin role is required.",
+      inputSchema: addPolicyDocumentInputSchema,
+      outputSchema: addPolicyDocumentOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ documentId, title, content }) => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+      if (!isAdmin(ctx.role)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Forbidden (403): Only company admins can add or update policy documents. Your current role in "${ctx.orgName}" is "${ctx.role}".`,
+            },
+          ],
+        };
+      }
+
+      const passages = splitIntoPassages(content);
+      if (passages.length === 0) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Document contains no non-empty rule lines. Provide at least one rule per line.",
+            },
+          ],
+        };
+      }
+      if (passages.length > 100) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Document has ${passages.length} lines, which exceeds the 100-rule limit per document.`,
+            },
+          ],
+        };
+      }
+
+      const vectors = await embedTexts(
+        passages.map((p) => p.content),
+        getEmbedOptions(),
+      );
+
+      await forTenant(env, ctx, async (client) => {
+        await client.query(
+          `INSERT INTO policy_documents (org_id, document_id, title, updated_at)
+           VALUES ($1, $2, $3, now())
+           ON CONFLICT (org_id, document_id) DO UPDATE SET title = $3, updated_at = now()`,
+          [ctx.orgId, documentId, title],
+        );
+        await client.query(
+          `DELETE FROM policy_passages WHERE org_id = $1 AND document_id = $2`,
+          [ctx.orgId, documentId],
+        );
+        for (let i = 0; i < passages.length; i++) {
+          await client.query(
+            `INSERT INTO policy_passages (org_id, document_id, line, content, embedding)
+             VALUES ($1, $2, $3, $4, $5::vector)`,
+            [
+              ctx.orgId,
+              documentId,
+              passages[i].line,
+              passages[i].content,
+              formatPgVector(vectors[i]),
+            ],
+          );
+        }
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Saved "${title}" (${documentId}) with ${passages.length} embedded passage(s) (${EMBED_DIMENSIONS} dimensions each).`,
+          },
+        ],
+        structuredContent: {
+          documentId,
+          title,
+          passagesStored: passages.length,
+          dimensions: EMBED_DIMENSIONS,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    "update_company_playbook",
+    {
+      title: "Update company playbook (admin only)",
+      description:
+        "Update your signed-in company's sales targets, product terms, and sign-off steps stored in Neon. Admin role is required; each field is capped at 500 characters and rendered as passive data in the company-playbook skill.",
+      inputSchema: updateCompanyPlaybookInputSchema,
+      outputSchema: updateCompanyPlaybookOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ salesTargets, productTerms, signOffSteps }) => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+      if (!isAdmin(ctx.role)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Forbidden (403): Only company admins can update the company playbook. Your current role in "${ctx.orgName}" is "${ctx.role}".`,
+            },
+          ],
+        };
+      }
+
+      await forTenant(env, ctx, async (client) => {
+        await client.query(
+          `INSERT INTO company_settings (org_id, sales_targets, product_terms, sign_off_steps, updated_at)
+           VALUES ($1, $2, $3, $4, now())
+           ON CONFLICT (org_id) DO UPDATE SET
+             sales_targets = EXCLUDED.sales_targets,
+             product_terms = EXCLUDED.product_terms,
+             sign_off_steps = EXCLUDED.sign_off_steps,
+             updated_at = now()`,
+          [ctx.orgId, salesTargets, productTerms, signOffSteps],
+        );
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Updated company-playbook settings for "${ctx.orgName}". Skill digest updated; clients will prompt for re-approval before loading the new playbook.`,
+          },
+        ],
+        structuredContent: {
+          company: ctx.orgName,
+          salesTargets,
+          productTerms,
+          signOffSteps,
+          digestChangedNote:
+            "The company-playbook SKILL.md digest changed so clients re-approve the updated skill.",
+        },
+      };
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Existing company & sales tools carried forward from Step 07
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "list_my_companies",
+    {
+      title: "List my companies",
+      description:
+        "List every company your signed-in account belongs to and show which one is active.",
+      inputSchema: listMyCompaniesInputSchema,
+      outputSchema: listMyCompaniesOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const ctx = getTenant();
+      const rows = await env.DB.prepare(
+        `SELECT o.id as id, o.name as name, m.role as role
+         FROM member m
+         JOIN organization o ON o.id = m.organizationId
+         WHERE m.userId = ?
+         ORDER BY m.createdAt ASC`,
+      )
+        .bind(ctx.userId)
+        .all<{ id: string; name: string; role: string }>();
+
+      const companies = (rows.results ?? []).map((r) => ({
+        name: r.name,
+        role: r.role,
+        isActive: r.id === ctx.orgId,
+      }));
+      const switchNote =
+        "Each OAuth token speaks for one company only. Reconnect to switch companies.";
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Active company: ${ctx.orgName} (role: ${ctx.role}). ${switchNote}`,
+          },
+        ],
+        structuredContent: {
+          activeCompany: ctx.orgName,
+          activeRole: ctx.role,
+          companies,
+          switchNote,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    "list_orders",
+    {
+      title: "List orders",
+      description:
+        "Show an interactive Orders Table widget of your company's sales orders with search and cursor pagination. Use when the user asks to see, list, browse, or filter orders.",
+      inputSchema: listOrdersInputSchema,
+      outputSchema: listOrdersOutputSchema,
+      _meta: { ui: { resourceUri: ORDERS_TABLE_URI } },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ limit, cursor }) => {
+      const ctx = getTenant();
+      const pageLimit = limit ?? 10;
+      const offset = cursor ? Math.max(0, Number.parseInt(cursor, 10) || 0) : 0;
+
+      const result = await forTenant(env, ctx, async (client) => {
+        const res = await client.query<{
+          order_id: string;
+          order_date: string;
+          customer_id: string;
+          customer_name: string;
+          item_count: number;
+          order_total: string;
+        }>(
+          `SELECT
+             o.order_id,
+             to_char(o.order_date, 'YYYY-MM-DD') AS order_date,
+             cu.customer_id,
+             cu.name AS customer_name,
+             COUNT(oi.product_id)::int AS item_count,
+             COALESCE(SUM(oi.unit_price * oi.quantity), 0)::numeric(12, 2)::text AS order_total
+           FROM orders o
+           JOIN customers cu
+             ON cu.org_id = o.org_id AND cu.customer_id = o.customer_id
+           LEFT JOIN order_items oi
+             ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+           WHERE o.org_id = $1
+           GROUP BY o.order_id, o.order_date, cu.customer_id, cu.name
+           ORDER BY o.order_date DESC, o.order_id DESC
+           LIMIT $2 OFFSET $3`,
+          [ctx.orgId, pageLimit + 1, offset],
+        );
+        const hasMore = res.rows.length > pageLimit;
+        const orders = hasMore ? res.rows.slice(0, pageLimit) : res.rows;
+        return {
+          orders,
+          returned: orders.length,
+          nextCursor: hasMore ? String(offset + pageLimit) : null,
+        };
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Showing ${result.returned} order(s).`,
+          },
+        ],
+        structuredContent: result,
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_sales_summary",
+    {
+      title: "Get sales summary",
+      description:
+        "Show an interactive Sales Summary bar chart widget grouped by 'month', 'product', or 'customer'. Use when the user asks for charts, trends, revenue breakdowns, top products, or best customers.",
+      inputSchema: getSalesSummaryInputSchema,
+      outputSchema: getSalesSummaryOutputSchema,
+      _meta: { ui: { resourceUri: SALES_CHART_URI } },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ groupBy, limit }) => {
+      const ctx = getTenant();
+      const queryKey =
+        groupBy === "month"
+          ? "monthly_revenue"
+          : groupBy === "product"
+            ? "top_products"
+            : "best_customers";
+      const spec = BUSINESS_QUERY_MAP[queryKey];
+
+      const rows = await forTenant(env, ctx, async (client) => {
+        const res = await client.query(spec.sql, [ctx.orgId, limit ?? 12]);
+        return res.rows as Array<Record<string, unknown>>;
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${spec.description}\n${JSON.stringify(rows, null, 2)}`,
+          },
+        ],
+        structuredContent: { groupBy, description: spec.description, rows },
+      };
+    },
+  );
+
+  server.registerTool(
+    "open_order_form",
+    {
+      title: "Open new sales order form",
+      description:
+        "Show an interactive New Sales Order form widget pre-loaded with your company's customers and products. Use when the user wants to create, place, or enter a new order interactively.",
+      inputSchema: openOrderFormInputSchema,
+      outputSchema: openOrderFormOutputSchema,
+      _meta: { ui: { resourceUri: ORDER_FORM_URI } },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const ctx = getTenant();
+      const data = await forTenant(env, ctx, async (client) => {
+        const custRes = await client.query<{ customer_id: string; name: string }>(
+          `SELECT customer_id, name FROM customers WHERE org_id = $1 ORDER BY name ASC`,
+          [ctx.orgId],
+        );
+        const prodRes = await client.query<{
+          product_id: string;
+          name: string;
+          catalog_price: string;
+        }>(
+          `SELECT product_id, name, catalog_price::text AS catalog_price
+           FROM products WHERE org_id = $1 ORDER BY product_id ASC`,
+          [ctx.orgId],
+        );
+        return { customers: custRes.rows, products: prodRes.rows };
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Order form ready (${data.customers.length} customers, ${data.products.length} products).`,
+          },
+        ],
+        structuredContent: data,
+      };
+    },
+  );
+
+  server.registerTool(
+    "create_order",
+    {
+      title: "Create sales order",
+      description:
+        "Create a new sales order for a customer in your active company inside a single transaction. Used by the OrderForm widget or directly when all product IDs and quantities are provided.",
+      inputSchema: createOrderInputSchema,
+      outputSchema: createOrderOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ customerId, items }) => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+      try {
+        const created = await insertOrderInNeon(env, ctx, customerId, items);
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Created order ${created.orderId} for ${created.customerId} (total PKR ${created.totalAmount}).`,
+            },
+          ],
+          structuredContent: created,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: err instanceof Error ? err.message : "Failed to create order.",
+            },
+          ],
+        };
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Per-user Draft Order tools backed by UserState Durable Object
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "add_to_draft",
+    {
+      title: "Add items to draft order",
+      description:
+        "Add or increment items in your per-user draft order stored in your UserState Durable Object (expires after 24 hours of inactivity).",
+      inputSchema: addToDraftInputSchema,
+      outputSchema: draftOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ customerId, items }) => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+
+      const stub = getUserStateStub(env, ctx);
+      const draft = await stub.addToDraft(customerId, items);
+      const payload = {
+        hasDraft: true,
+        customerId: draft.customerId,
+        items: draft.items,
+        updatedAt: new Date(draft.updatedAt).toISOString(),
+      };
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Draft updated for ${draft.customerId}: ${draft.items.map((i) => `${i.productId} x${i.quantity}`).join(", ")}.`,
+          },
+        ],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    "view_draft",
+    {
+      title: "View draft order",
+      description: "View your current per-user draft order from your UserState Durable Object.",
+      inputSchema: viewDraftInputSchema,
+      outputSchema: draftOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const ctx = getTenant();
+      const stub = getUserStateStub(env, ctx);
+      const draft = await stub.getDraft();
+      if (!draft) {
+        return {
+          content: [{ type: "text", text: "Your draft order is currently empty." }],
+          structuredContent: {
+            hasDraft: false,
+            customerId: null,
+            items: [],
+            updatedAt: null,
+          },
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Draft for ${draft.customerId}: ${draft.items.map((i) => `${i.productId} x${i.quantity}`).join(", ")}.`,
+          },
+        ],
+        structuredContent: {
+          hasDraft: true,
+          customerId: draft.customerId,
+          items: draft.items,
+          updatedAt: new Date(draft.updatedAt).toISOString(),
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    "clear_draft",
+    {
+      title: "Clear draft order",
+      description: "Discard your current per-user draft order.",
+      inputSchema: clearDraftInputSchema,
+      outputSchema: clearDraftOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+
+      const stub = getUserStateStub(env, ctx);
+      const cleared = await stub.clearDraft();
+      return {
+        content: [
+          {
+            type: "text",
+            text: cleared ? "Draft order cleared." : "Draft order was already empty.",
+          },
+        ],
+        structuredContent: { cleared },
+      };
+    },
+  );
+
+  server.registerTool(
+    "submit_draft",
+    {
+      title: "Submit draft order",
+      description:
+        "Validate your current draft order, save it to Neon inside a single transaction, and clear the draft only after the order is saved.",
+      inputSchema: submitDraftInputSchema,
+      outputSchema: createOrderOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+
+      const stub = getUserStateStub(env, ctx);
+      const draft = await stub.getDraft();
+      if (!draft || draft.items.length === 0) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "No active draft order to submit. Use add_to_draft first.",
+            },
+          ],
+        };
+      }
+
+      try {
+        const created = await insertOrderInNeon(env, ctx, draft.customerId, draft.items);
+        await stub.clearDraft();
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Submitted draft as order ${created.orderId} for ${created.customerId} (total PKR ${created.totalAmount}) and cleared draft.`,
+            },
+          ],
+          structuredContent: created,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: err instanceof Error ? err.message : "Failed to submit draft order.",
+            },
+          ],
+        };
+      }
+    },
+  );
+
+  server.registerTool(
+    "bulk_import_orders",
+    {
+      title: "Bulk import orders (background queue)",
+      description:
+        "Validate CSV order data (customer_id,product_id,quantity,order_date), create an import record in Neon, queue batches of 50 rows onto Cloudflare Queues, and return an importId immediately.",
+      inputSchema: bulkImportOrdersInputSchema,
+      outputSchema: bulkImportOrdersOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ csv }) => {
+      const ctx = getTenant();
+      const rateErr = await enforceWriteRateLimit(env, ctx);
+      if (rateErr) return rateErr;
+
+      let rows;
+      try {
+        rows = parseOrderCsv(csv).rows;
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: err instanceof Error ? err.message : "Invalid CSV input.",
+            },
+          ],
+        };
+      }
+
+      const importId = `IMP-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+      await forTenant(env, ctx, async (client) => {
+        await client.query(
+          `INSERT INTO imports (org_id, import_id, user_id, status, total_rows)
+           VALUES ($1, $2, $3, 'queued', $4)`,
+          [ctx.orgId, importId, ctx.userId, rows.length],
+        );
+      });
+
+      const batches = chunkRows(rows, IMPORT_BATCH_SIZE);
+      for (const batchRows of batches) {
+        const message: ImportQueueMessage = {
+          tenant: {
+            orgId: ctx.orgId,
+            userId: ctx.userId,
+            requestId: crypto.randomUUID(),
+          },
+          importId,
+          rows: batchRows,
+        };
+        await env.ORDER_IMPORTS.send(message);
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Queued import ${importId} with ${rows.length} row(s) across ${batches.length} batch(es). Call get_import_status with importId "${importId}" to track progress.`,
+          },
+        ],
+        structuredContent: {
+          importId,
+          status: "queued",
+          totalRows: rows.length,
+          batchesQueued: batches.length,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_import_status",
+    {
+      title: "Get bulk import status",
+      description:
+        "Check progress, completed rows, failed rows (with reasons), and refusal status for a bulk order import started in your active company.",
+      inputSchema: getImportStatusInputSchema,
+      outputSchema: getImportStatusOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ importId }) => {
+      const ctx = getTenant();
+      const result = await forTenant(env, ctx, async (client) => {
+        const impRes = await client.query<{
+          import_id: string;
+          status: string;
+          total_rows: number;
+          done_rows: number;
+          failed_rows: number;
+          refused_reason: string | null;
+        }>(
+          `SELECT import_id, status, total_rows, done_rows, failed_rows, refused_reason
+           FROM imports WHERE org_id = $1 AND import_id = $2`,
+          [ctx.orgId, importId],
+        );
+        if (impRes.rows.length === 0) return null;
+
+        const failRes = await client.query<{ row_number: number; reason: string }>(
+          `SELECT row_number, reason
+           FROM import_failures
+           WHERE org_id = $1 AND import_id = $2
+           ORDER BY row_number ASC
+           LIMIT 25`,
+          [ctx.orgId, importId],
+        );
+
+        const row = impRes.rows[0];
+        return {
+          importId: row.import_id,
+          status: row.status,
+          finished: row.status === "completed" || row.status === "refused",
+          totalRows: row.total_rows,
+          doneRows: row.done_rows,
+          failedRows: row.failed_rows,
+          refusedReason: row.refused_reason,
+          failures: failRes.rows.map((f) => ({
+            rowNumber: f.row_number,
+            reason: f.reason,
+          })),
+          failuresTruncated: row.failed_rows > 25,
+        };
+      });
+
+      if (!result) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Import "${importId}" was not found for your company.`,
+            },
+          ],
+        };
+      }
+
+      const failSummary =
+        result.failures.length > 0
+          ? `\nFailed rows:\n${result.failures.map((f) => `- Row ${f.rowNumber}: ${f.reason}`).join("\n")}`
+          : "";
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Import ${result.importId}: status=${result.status}, done=${result.doneRows}/${result.totalRows}, failed=${result.failedRows}.${result.refusedReason ? ` Refused: ${result.refusedReason}` : ""}${failSummary}`,
+          },
+        ],
+        structuredContent: result,
+      };
+    },
+  );
+
+  return server;
+}
+
+async function insertOrderInNeon(
+  workerEnv: Env,
+  ctx: TenantContext,
+  customerId: string,
+  items: DraftItem[],
+) {
+  return forTenant(workerEnv, ctx, async (client) => {
+    const cust = await client.query<{ customer_id: string }>(
+      `SELECT customer_id FROM customers WHERE org_id = $1 AND customer_id = $2`,
+      [ctx.orgId, customerId],
+    );
+    if (cust.rows.length === 0) {
+      throw new Error(`Customer "${customerId}" not found for your company.`);
+    }
+
+    const orderId = `ORD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    await client.query(
+      `INSERT INTO orders (org_id, order_id, customer_id, order_date)
+       VALUES ($1, $2, $3, CURRENT_DATE)`,
+      [ctx.orgId, orderId, customerId],
+    );
+
+    let total = 0;
+    for (const item of items) {
+      const prod = await client.query<{ catalog_price: string }>(
+        `SELECT catalog_price::text AS catalog_price
+         FROM products WHERE org_id = $1 AND product_id = $2`,
+        [ctx.orgId, item.productId],
+      );
+      if (prod.rows.length === 0) {
+        throw new Error(`Product "${item.productId}" not found for your company.`);
+      }
+      const unitPrice = Number(prod.rows[0].catalog_price);
+      total += unitPrice * item.quantity;
+      await client.query(
+        `INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [ctx.orgId, orderId, item.productId, item.quantity, unitPrice],
+      );
+    }
+
+    return {
+      orderId,
+      customerId,
+      totalAmount: total.toFixed(2),
+      itemCount: items.length,
+    };
+  });
+}
+
+export async function handleProtectedMcp(
+  request: Request,
+  workerEnv: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const auth = createAuth(workerEnv);
+  const baseUrl = workerEnv.BETTER_AUTH_URL.replace(/\/+$/, "");
+
+  const protectedHandler = requireMcpAuth(
+    auth,
+    async (req, claims) => {
+      const userId = typeof claims.sub === "string" ? claims.sub : "";
+      if (!userId) {
+        return Response.json(
+          { error: "invalid_token", error_description: "Token missing sub claim." },
+          { status: 401 },
+        );
+      }
+
+      const tokenOrgId =
+        typeof claims.org_id === "string" ? claims.org_id : undefined;
+      const email = typeof claims.email === "string" ? claims.email : "";
+
+      let tenant = await resolveTenantContext(workerEnv.DB, {
+        userId,
+        email,
+        tokenOrgId,
+      });
+
+      if (!tenant && !tokenOrgId) {
+        await ensurePersonalOrganization(workerEnv.DB, {
+          id: userId,
+          email: email || userId,
+        });
+        tenant = await resolveTenantContext(workerEnv.DB, { userId, email });
+      }
+
+      if (!tenant) {
+        return Response.json(
+          {
+            error: "access_denied",
+            error_description:
+              "You are no longer a member of this company. Reconnect to select an active company.",
+          },
+          { status: 403 },
+        );
+      }
+
+      return runWithTenant(tenant, () => mcpHandler(req, workerEnv, ctx));
+    },
+    {
+      resource: `${baseUrl}/mcp`,
+      // Match Better Auth's published OAuth issuer claim (includes /api/auth).
+      issuer: `${baseUrl}/api/auth`,
+    },
+  );
+
+  return protectedHandler(request);
+}
+
+export default {
+  async fetch(
+    request: Request,
+    workerEnv: Env,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/login") {
+      return renderLoginPage();
+    }
+    if (url.pathname === "/consent") {
+      return renderConsentPage();
+    }
+    if (
+      url.pathname.startsWith("/api/auth") ||
+      url.pathname.startsWith("/.well-known/")
+    ) {
+      const auth = createAuth(workerEnv);
+      return auth.handler(request);
+    }
+    if (url.pathname === "/mcp") {
+      return handleProtectedMcp(request, workerEnv, ctx);
+    }
+
+    return new Response("Not Found", { status: 404 });
+  },
+
+  async queue(batch: MessageBatch<unknown>, workerEnv: Env): Promise<void> {
+    for (const message of batch.messages) {
+      const body = message.body as ImportQueueMessage;
+      try {
+        if (batch.queue === IMPORT_DLQ_NAME) {
+          await processDlqMessage(workerEnv, body);
+          message.ack();
+        } else if (batch.queue === IMPORT_QUEUE_NAME) {
+          await processImportMessage(workerEnv, body);
+          message.ack();
+        } else {
+          message.ack();
+        }
+      } catch (err) {
+        console.error("Queue batch item failed:", err);
+        message.retry();
+      }
+    }
+  },
+} satisfies ExportedHandler<Env>;
