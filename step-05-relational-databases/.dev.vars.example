@@ -1,0 +1,6 @@
+# Local development secrets (copy to .dev.vars and fill in real values).
+# Never commit .dev.vars — it is git-ignored.
+
+BETTER_AUTH_SECRET=replace-with-a-random-32-byte-base64-secret
+BETTER_AUTH_URL=https://learn-mcp-step-05.shakirhussain.workers.dev
+NEON_URL=postgresql://USER:PASSWORD@HOST/DATABASE?sslmode=require
