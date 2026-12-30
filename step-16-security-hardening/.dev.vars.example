@@ -1,0 +1,13 @@
+# Local development secrets (copy to .dev.vars and fill in real values).
+# Never commit .dev.vars — it is git-ignored.
+
+BETTER_AUTH_SECRET=replace-with-a-random-32-byte-base64-secret
+REQUEST_STATE_SECRET=replace-with-a-random-32-byte-base64-secret
+BETTER_AUTH_URL=https://learn-mcp-step-16.shakirhussain1.workers.dev
+# Owner URL used ONLY by db:migrate, db:seed, and embed scripts
+NEON_OWNER_URL=postgresql://OWNER:PASSWORD@HOST/DATABASE?sslmode=verify-full
+# Least-privilege shared connector role URL (app_connector, NOBYPASSRLS)
+NEON_URL=postgresql://app_connector:PASSWORD@HOST/DATABASE?sslmode=verify-full
+# Optional: Workers AI token for local npm run embed (named so cf CLI does not confuse it with deploy auth)
+# WORKERS_AI_API_TOKEN=replace-with-workers-ai-token
+# CF_ACCOUNT_ID=replace-with-account-id
