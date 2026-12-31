@@ -1,0 +1,22 @@
+[
+  { "id": 1, "intent": "How did we do last quarter? Show headline KPIs.", "expectedTool": "get_sales_kpis", "expectedWidget": "ui://stockroom/kpi-card.html" },
+  { "id": 2, "intent": "Give me our total revenue, order count, and average order value for this year.", "expectedTool": "get_sales_kpis", "expectedWidget": "ui://stockroom/kpi-card.html" },
+  { "id": 3, "intent": "What are this month's headline sales numbers?", "expectedTool": "get_sales_kpis", "expectedWidget": "ui://stockroom/kpi-card.html" },
+  { "id": 4, "intent": "Show me a monthly sales revenue chart for 2026.", "expectedTool": "get_sales_summary", "expectedWidget": "ui://stockroom/sales-chart.html" },
+  { "id": 5, "intent": "Compare revenue by product in a chart.", "expectedTool": "get_sales_summary", "expectedWidget": "ui://stockroom/sales-chart.html" },
+  { "id": 6, "intent": "Which customers spent the most? Show a chart.", "expectedTool": "get_sales_summary", "expectedWidget": "ui://stockroom/sales-chart.html" },
+  { "id": 7, "intent": "Show me the latest 10 orders in a searchable table.", "expectedTool": "list_orders", "expectedWidget": "ui://stockroom/orders-table.html" },
+  { "id": 8, "intent": "Open the interactive order form so I can place a new order.", "expectedTool": "open_order_form", "expectedWidget": "ui://stockroom/order-form.html" },
+  { "id": 9, "intent": "Start a durable 2026 sales report and show progress.", "expectedTool": "generate_sales_report", "expectedWidget": "ui://stockroom/task-status.html" },
+  { "id": 10, "intent": "Check the status of sales report run cf_123.", "expectedTool": "get_report_status", "expectedWidget": "ui://stockroom/task-status.html" },
+  { "id": 11, "intent": "Create an order for CUST-01 with 2 units of PROD-01.", "expectedTool": "create_order", "expectedWidget": null },
+  { "id": 12, "intent": "Add 3 units of PROD-02 for CUST-02 to my draft.", "expectedTool": "add_to_draft", "expectedWidget": null },
+  { "id": 13, "intent": "Show what is in my draft order right now.", "expectedTool": "view_draft", "expectedWidget": null },
+  { "id": 14, "intent": "What is our return and discount policy?", "expectedTool": "search_sales_policy", "expectedWidget": null },
+  { "id": 15, "intent": "Find cooking oil products in our catalog.", "expectedTool": "find_products", "expectedWidget": null },
+  { "id": 16, "intent": "What company am I signed in to?", "expectedTool": "list_my_companies", "expectedWidget": null },
+  { "id": 17, "intent": "Show any recent order.created or sales.threshold_reached events.", "expectedTool": "list_recent_events", "expectedWidget": null },
+  { "id": 18, "intent": "Set monthly sales threshold to 25000 PKR.", "expectedTool": "set_sales_threshold", "expectedWidget": null },
+  { "id": 19, "intent": "Cancel order ORD-1001 permanently.", "expectedTool": "cancel_order", "expectedWidget": null },
+  { "id": 20, "intent": "Show the last 10 security audit logs.", "expectedTool": "list_audit_logs", "expectedWidget": null }
+]

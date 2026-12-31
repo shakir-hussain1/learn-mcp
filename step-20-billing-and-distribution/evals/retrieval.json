@@ -1,0 +1,19 @@
+{
+  "description": "Fixed 12-question retrieval eval (6 per company: 5 answerable + 1 off-topic abstain).",
+  "threshold": 0.45,
+  "questions": [
+    { "company": "demo-org", "question": "What discount can a sales rep give on orders above PKR 50,000 without manager approval?", "expectedDocument": "discounts.md", "expectedLine": 1 },
+    { "company": "demo-org", "question": "When do discounts up to 15% require written approval from the regional sales manager?", "expectedDocument": "discounts.md", "expectedLine": 2 },
+    { "company": "demo-org", "question": "Can opened food oil rice or tea packages be returned?", "expectedDocument": "returns.md", "expectedLine": 2 },
+    { "company": "demo-org", "question": "How many hours to report damaged deliveries photographed on receipt?", "expectedDocument": "returns.md", "expectedLine": 3 },
+    { "company": "demo-org", "question": "What payment terms do approved wholesale accounts receive?", "expectedDocument": "credit.md", "expectedLine": 1 },
+    { "company": "demo-org", "question": "Who won the cricket world cup championship trophy?", "expectedAction": "abstain" },
+
+    { "company": "other-org", "question": "What discount can a sales rep give on orders above PKR 50,000 without manager approval?", "expectedDocument": "discounts.md", "expectedLine": 1 },
+    { "company": "other-org", "question": "Who approves any discount above 5%?", "expectedDocument": "discounts.md", "expectedLine": 2 },
+    { "company": "other-org", "question": "Can unopened sealed items be returned within 7 days with a restocking fee?", "expectedDocument": "returns.md", "expectedLine": 1 },
+    { "company": "other-org", "question": "What payment terms do standard wholesale accounts receive?", "expectedDocument": "credit.md", "expectedLine": 1 },
+    { "company": "other-org", "question": "How must new buyers pay for their first three orders?", "expectedDocument": "credit.md", "expectedLine": 3 },
+    { "company": "other-org", "question": "What is the weather forecast in Tokyo tomorrow?", "expectedAction": "abstain" }
+  ]
+}
